@@ -170,10 +170,31 @@ script (`$Image`, `$SaveDir`, `$CookiesFile`).
 re-pasting either — for when the fix was somewhere else (adding cookies, turning
 the VPN off, waiting out a rate limit) and you just want the same download again.
 
-**Temporary cookies** loads a `cookies.txt` for this session only. It is copied
-to a file under `%TEMP%`, used for every download while the script is open, then
-overwritten and deleted when you quit. Your `~\cookies.txt` is never written, so
-nothing persists and no session token is left in a predictable path.
+**Sign in / cookies** gives you two ways to authenticate, neither of which
+persists past the session:
+
+**1. Sign in with Firefox.** Opens a blank, throwaway Firefox profile at YouTube.
+You sign in with a burner account and close the window; the script reads the
+session straight from that profile and deletes the whole profile on quit. Your
+password goes into Firefox, never into this script.
+
+Firefox specifically, because its `cookies.sqlite` isn't OS-encrypted — see the
+note below on why Chromium browsers can't be used this way. Install it with
+`winget install Mozilla.Firefox` if you haven't got it; the option tells you so
+if it's missing.
+
+> **Close the Firefox window, don't kill it.** Firefox buffers cookies in a
+> write-ahead log and flushes them to the database on a clean exit. Force-killing
+> it leaves your login in the log where yt-dlp can't read it. The script detects
+> this case and tells you rather than failing silently.
+
+**2. Load a cookies.txt** you exported with a browser extension. It's copied to a
+file under `%TEMP%`, used for every download while the script is open, then
+overwritten with random bytes and deleted when you quit. Your `~\cookies.txt` is
+never written, so no session token is left in a predictable path.
+
+Either way the banner shows which mode is active, and a bot wall offers this
+directly from the retry prompt.
 
 > Cookies cannot be *generated* — they are a real signed-in Google session, so
 > they have to come from a browser you are logged into. The temporary option just
@@ -202,9 +223,17 @@ A cookies.txt browser extension sidesteps both, because it runs *inside* Chrome
 and reads cookies through the extension API, with no decryption involved. Hence
 the manual export.
 
-Firefox is the exception — its `cookies.sqlite` isn't OS-encrypted, so mounting a
-Firefox profile would work. That path isn't implemented here; open an issue if
-you want it.
+Firefox is the exception — its `cookies.sqlite` isn't OS-encrypted. The same test
+against a Firefox profile returns:
+
+```
+Extracting cookies from firefox
+Extracted 0 cookies from firefox
+```
+
+No decryption error: the store was read, it was simply empty (that profile had
+never signed in). That is why **Sign in with Firefox** is the option that exists,
+and the Chromium ones aren't.
 
 </details>
 

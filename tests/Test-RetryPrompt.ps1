@@ -33,7 +33,7 @@ function docker { $global:LASTEXITCODE = 0 }
 $PULL  = 'Update image, then retry'
 $RETRY = 'Retry now'
 $MENU  = 'Back to menu'
-$COOKS = 'Load temporary cookies, then retry'
+$COOKS = 'Sign in or load cookies, then retry'
 
 $fail = 0
 foreach ($kind in @('403','extractor','unknown','429','botwall','filesystem','docker','age','unavailable')) {

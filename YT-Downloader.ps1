@@ -107,12 +107,11 @@ function Show-Banner {
         else                 { Write-Status 'Engine' ('updated ' + [string]$age + ' day(s) ago') Green }
     }
     Write-Status 'Save to' $SaveDir Cyan
-    if ($script:TempCookies -and (Test-Path $script:TempCookies -PathType Leaf)) {
-        Write-Status 'Cookies' ('temporary ' + $G.Md + ' session only, shredded on quit') Yellow
-    } elseif (Test-Path $CookiesFile -PathType Leaf) {
-        Write-Status 'Cookies' ($CookiesFile + ' (authenticated)') Yellow
-    } else {
-        Write-Status 'Cookies' ('none ' + $G.Md + ' anonymous mode') DarkGray
+    switch (Get-CookieMode) {
+        'firefox'    { Write-Status 'Cookies' ('Firefox sign-in ' + $G.Md + ' session only, shredded on quit') Yellow }
+        'temp'       { Write-Status 'Cookies' ('temporary ' + $G.Md + ' session only, shredded on quit') Yellow }
+        'persistent' { Write-Status 'Cookies' ($CookiesFile + ' (authenticated)') Yellow }
+        default      { Write-Status 'Cookies' ('none ' + $G.Md + ' anonymous mode') DarkGray }
     }
     Write-Rule
 }
@@ -196,19 +195,20 @@ function Read-Menu {
 # used by every run, and it outlives the session. Temporary cookies are copied to a
 # per-session file under TEMP, used only while the script is open, and shredded on
 # the way out - so a session token is not left sitting in a predictable path.
-$script:TempCookies = ''
+$script:TempCookies = ''   # a cookies.txt copied for this session
+$script:FFProfile   = ''   # a throwaway Firefox profile signed in for this session
 
-function Get-ActiveCookies {
-    # temporary wins over persistent; '' means anonymous
-    if ($script:TempCookies -and (Test-Path $script:TempCookies -PathType Leaf)) { return $script:TempCookies }
-    if (Test-Path $CookiesFile -PathType Leaf) { return $CookiesFile }
-    return ''
+function Get-CookieMode {
+    # most-specific first; 'none' means anonymous
+    if ($script:FFProfile   -and (Test-Path (Join-Path $script:FFProfile 'cookies.sqlite') -PathType Leaf)) { return 'firefox' }
+    if ($script:TempCookies -and (Test-Path $script:TempCookies -PathType Leaf)) { return 'temp' }
+    if (Test-Path $CookiesFile -PathType Leaf) { return 'persistent' }
+    return 'none'
 }
 
-function Clear-TempCookies {
-    if (-not $script:TempCookies) { return }
-    if (Test-Path $script:TempCookies -PathType Leaf) {
-        # overwrite before unlinking: this file is a live Google session
+function Clear-SessionCookies {
+    # both carry a live Google session, so neither may outlive the script
+    if ($script:TempCookies -and (Test-Path $script:TempCookies -PathType Leaf)) {
         try {
             $len = (Get-Item $script:TempCookies).Length
             if ($len -gt 0) {
@@ -220,6 +220,115 @@ function Clear-TempCookies {
         Remove-Item $script:TempCookies -Force -ErrorAction SilentlyContinue
     }
     $script:TempCookies = ''
+
+    if ($script:FFProfile -and (Test-Path $script:FFProfile)) {
+        # the whole profile goes, not just the cookie db - sessionstore and the
+        # cache hold recoverable auth material too
+        Remove-Item $script:FFProfile -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $script:FFProfile = ''
+}
+
+function Find-Firefox {
+    foreach ($p in @("$env:ProgramFiles\Mozilla Firefox\firefox.exe",
+                     "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe",
+                     "$env:LOCALAPPDATA\Mozilla Firefox\firefox.exe")) {
+        if (Test-Path $p) { return $p }
+    }
+    $c = Get-Command firefox.exe -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    return ''
+}
+
+function Start-FirefoxSignIn {
+    # Firefox, specifically: its cookies.sqlite is not OS-encrypted, so yt-dlp can
+    # read it. Chromium browsers encrypt theirs (DPAPI, plus app-bound 'v20' since
+    # Chrome 127), which defeats --cookies-from-browser even outside a container.
+    $ff = Find-Firefox
+    if (-not $ff) {
+        Write-Bad 'Firefox is not installed.'
+        Write-Note 'Install it with:  winget install Mozilla.Firefox'
+        Write-Note 'It is used only as a disposable sign-in window. Chromium'
+        Write-Note 'browsers encrypt their cookie store, so they cannot be read.'
+        return $false
+    }
+
+    Clear-SessionCookies
+    $script:FFProfile = Join-Path $env:TEMP ('ytdl-ffprofile-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $script:FFProfile -Force | Out-Null
+
+    Write-Host ''
+    Write-Host '   Sign in with Firefox' -ForegroundColor Cyan
+    Write-Note 'A blank, throwaway Firefox profile is opening at YouTube. It'
+    Write-Note 'shares nothing with your normal browsing: no history, no'
+    Write-Note 'extensions, no existing logins.'
+    Write-Note ' '
+    Write-Note '  1. sign in with a THROWAWAY Google account'
+    Write-Note '  2. close the Firefox window when you are done'
+    Write-Note ' '
+    Write-Note 'You type your password into Firefox itself - this script never'
+    Write-Note 'sees it. The whole profile is deleted when you quit.'
+    Write-Host ''
+
+    try {
+        $p = Start-Process $ff -ArgumentList @('-profile', $script:FFProfile, '-no-remote', 'https://www.youtube.com/') -PassThru
+    } catch {
+        Write-Bad ('Could not launch Firefox: ' + $_.Exception.Message)
+        Clear-SessionCookies
+        return $false
+    }
+
+    Write-Host ('   ' + $G.Dot + ' waiting for you to close Firefox...') -ForegroundColor Yellow
+    try { $p.WaitForExit() } catch { }
+
+    $db = Join-Path $script:FFProfile 'cookies.sqlite'
+    if (-not (Test-Path $db -PathType Leaf)) {
+        Write-Bad 'That profile has no cookie store - did Firefox actually open?'
+        Clear-SessionCookies
+        return $false
+    }
+
+    # Merely visiting YouTube signed-out still writes consent cookies, so file size
+    # proves nothing - look for a Google auth cookie name in the raw store.
+    # Scan the write-ahead log too. Firefox checkpoints it into the db on a clean
+    # exit, but a killed window leaves the cookies in the log, where yt-dlp cannot
+    # see them: it copies the db alone and opens that. Measured, not assumed - a
+    # killed headless run left a 256 KB -wal and yt-dlp read 'Extracted 0 cookies'.
+    $wal = $db + '-wal'
+    $inDb = $false; $inWal = $false
+    foreach ($pair in @(@($db,'db'), @($wal,'wal'))) {
+        if (-not (Test-Path $pair[0] -PathType Leaf)) { continue }
+        try {
+            $txt = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($pair[0]))
+            if ($txt -match 'SAPISID|__Secure-1PSID|LOGIN_INFO') {
+                if ($pair[1] -eq 'db') { $inDb = $true } else { $inWal = $true }
+            }
+        } catch { }
+    }
+
+    if ($inDb) {
+        Write-Ok 'Signed-in session captured for this session only.'
+    } elseif ($inWal) {
+        Write-Bad 'Firefox did not shut down cleanly.'
+        Write-Note 'Your login is still in its write-ahead log, which yt-dlp cannot'
+        Write-Note 'read. Run the sign-in again and close the Firefox WINDOW rather'
+        Write-Note 'than killing it, so the cookies get flushed to the database.'
+    } else {
+        Write-Note 'No Google login cookie found in that profile. If you did not'
+        Write-Note 'actually sign in, downloads will hit the same wall as before.'
+    }
+    return $true
+}
+
+function Get-CookieSource {
+    # one chooser, used by the menu and by the retry prompt
+    Write-Host ''
+    $how = Read-Menu 'Get cookies how?' `
+        @('Sign in with Firefox','Load a cookies.txt I exported','Cancel') '1' `
+        @('opens a throwaway window, you sign in','from a browser extension','stay anonymous')
+    if     ($how -eq '1') { Start-FirefoxSignIn | Out-Null }
+    elseif ($how -eq '2') { Set-TempCookies }
+    else                  { Write-Note 'cancelled - still anonymous' }
 }
 
 function Pick-CookiesFile {
@@ -256,7 +365,7 @@ function Set-TempCookies {
         Write-Note 'Warning: no youtube/google domain seen near the top of the file.'
     }
 
-    Clear-TempCookies
+    Clear-SessionCookies
     $script:TempCookies = Join-Path $env:TEMP ('ytdl-cookies-' + [guid]::NewGuid().ToString('N') + '.txt')
     try {
         Copy-Item $src $script:TempCookies -Force
@@ -360,13 +469,26 @@ function Invoke-Download {
     if ($mount -match '^[A-Za-z]:$') { $mount += '/' }
     $runArgs = @('run','--rm','-v',($mount + ':/downloads'))
     $cookieArgs = @()
-    $activeCookies = Get-ActiveCookies
-    if ($activeCookies) {
-        $cMount = $activeCookies -replace '\\','/'
-        $runArgs   += @('-v',($cMount + ':/cookies.txt:ro'))
-        $cookieArgs = @('--cookies','/cookies.txt')
-        $mode = if ($activeCookies -eq $script:TempCookies) { 'temporary cookies (session only)' } else { 'cookies.txt (authenticated)' }
-        Write-Host ("`n   " + $G.Dot + ' using ' + $mode) -ForegroundColor Yellow
+    switch (Get-CookieMode) {
+        'firefox' {
+            # mounted read-only: yt-dlp copies cookies.sqlite before reading it
+            $pMount = $script:FFProfile -replace '\\','/'
+            $runArgs   += @('-v',($pMount + ':/ffprofile:ro'))
+            $cookieArgs = @('--cookies-from-browser','firefox:/ffprofile')
+            Write-Host ("`n   " + $G.Dot + ' using Firefox sign-in (session only)') -ForegroundColor Yellow
+        }
+        'temp' {
+            $cMount = $script:TempCookies -replace '\\','/'
+            $runArgs   += @('-v',($cMount + ':/cookies.txt:ro'))
+            $cookieArgs = @('--cookies','/cookies.txt')
+            Write-Host ("`n   " + $G.Dot + ' using temporary cookies (session only)') -ForegroundColor Yellow
+        }
+        'persistent' {
+            $cMount = $CookiesFile -replace '\\','/'
+            $runArgs   += @('-v',($cMount + ':/cookies.txt:ro'))
+            $cookieArgs = @('--cookies','/cookies.txt')
+            Write-Host ("`n   " + $G.Dot + ' using cookies.txt (authenticated)') -ForegroundColor Yellow
+        }
     }
     $runArgs += @($Image) + $SleepArgs + $cookieArgs + $FmtArgs +
                 @('-o','/downloads/%(title)s.%(ext)s',$Url)
@@ -559,8 +681,8 @@ function Start-Download {
         $opts = @(); $hints = @(); $map = @()
         if ($wantsCooks) {
             $ch = 'the actual fix for this one'
-            if ($script:TempCookies) { $ch = 'swap in a different session and try again' }
-            $opts += 'Load temporary cookies, then retry'
+            if ((Get-CookieMode) -ne 'none') { $ch = 'swap in a different session and try again' }
+            $opts += 'Sign in or load cookies, then retry'
             $hints += $ch
             $map += 'cookieretry'
         }
@@ -599,8 +721,8 @@ function Start-Download {
                 else { Write-Bad 'Pull failed - retrying with the current image anyway.' }
             }
             'cookieretry' {
-                Set-TempCookies
-                if (-not (Get-ActiveCookies)) { Write-Note 'Still anonymous - the retry will almost certainly fail the same way.' }
+                Get-CookieSource
+                if ((Get-CookieMode) -eq 'none') { Write-Note 'Still anonymous - the retry will almost certainly fail the same way.' }
             }
             'retry' { Write-Host ("`n   " + $G.Dn + ' retrying...') -ForegroundColor Cyan }
             'menu'  { return }
@@ -628,15 +750,14 @@ while ($true) {
     } else {
         $lastHint = 'nothing downloaded yet'
     }
-    if ($script:TempCookies -and (Test-Path $script:TempCookies -PathType Leaf)) {
-        $cookHint = 'loaded ' + $G.Md + ' session only'
-    } elseif (Test-Path $CookiesFile -PathType Leaf) {
-        $cookHint = 'persistent cookies.txt in use'
-    } else {
-        $cookHint = 'anonymous ' + $G.Md + ' needed for bot walls'
+    switch (Get-CookieMode) {
+        'firefox'    { $cookHint = 'Firefox sign-in ' + $G.Md + ' session only' }
+        'temp'       { $cookHint = 'loaded ' + $G.Md + ' session only' }
+        'persistent' { $cookHint = 'persistent cookies.txt in use' }
+        default      { $cookHint = 'anonymous ' + $G.Md + ' needed for bot walls' }
     }
     $action = Read-Menu 'Menu:' `
-        @('Download a URL','Change save folder','Update yt-dlp image','Info / about engine','Retry last URL','Temporary cookies','Quit') '1' `
+        @('Download a URL','Change save folder','Update yt-dlp image','Info / about engine','Retry last URL','Sign in / cookies','Quit') '1' `
         @('','','pull latest release',('versions ' + $G.Md + ' paths ' + $G.Md + ' links'),$lastHint,$cookHint,'')
     switch ($action) {
         '2' { $p = Pick-Folder; if ($p) { $SaveDir = $p }; continue }
@@ -658,13 +779,15 @@ while ($true) {
             Read-Host "`n   Enter for menu"; continue
         }
         '6' {
-            if ($script:TempCookies -and (Test-Path $script:TempCookies -PathType Leaf)) {
+            $m = Get-CookieMode
+            if ($m -eq 'firefox' -or $m -eq 'temp') {
+                $what = if ($m -eq 'firefox') { 'A Firefox sign-in is loaded:' } else { 'Temporary cookies are loaded:' }
                 Write-Host ''
-                $c = Read-Menu 'Temporary cookies are loaded:' @('Replace them','Clear them now','Back') '3'
-                if     ($c -eq '1') { Set-TempCookies }
-                elseif ($c -eq '2') { Clear-TempCookies; Write-Ok 'Temporary cookies shredded.' }
+                $c = Read-Menu $what @('Replace them','Clear them now','Back') '3'
+                if     ($c -eq '1') { Get-CookieSource }
+                elseif ($c -eq '2') { Clear-SessionCookies; Write-Ok 'Session cookies shredded.' }
             } else {
-                Set-TempCookies
+                Get-CookieSource
             }
             Read-Host "`n   Enter for menu"; continue
         }
@@ -683,5 +806,5 @@ while ($true) {
     if ($action -eq '7') { break }
 }
 } finally {
-    Clear-TempCookies
+    Clear-SessionCookies
 }

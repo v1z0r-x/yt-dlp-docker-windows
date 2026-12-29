@@ -179,6 +179,35 @@ nothing persists and no session token is left in a predictable path.
 > they have to come from a browser you are logged into. The temporary option just
 > means they don't outlive the session.
 
+<details>
+<summary>Why there's no <code>--cookies-from-browser</code> option</summary>
+
+yt-dlp can read cookies straight out of a browser profile, which would skip the
+manual export. It isn't offered here because it doesn't work from a container on
+Windows. Mounting a Chrome profile read-only and asking for it gives:
+
+```
+Extracting cookies from chrome
+Extracted 0 cookies from chrome (85 could not be decrypted)
+WARNING: unknown cookie version: "b'v20'"
+```
+
+Two things are in the way. Chromium on Windows encrypts its cookie store with
+**DPAPI**, bound to your Windows account, which a Linux container cannot unwrap.
+And since Chrome 127 the store uses **app-bound encryption** (`v20`), where the
+key is tied to the Chrome binary itself — that one defeats `--cookies-from-browser`
+even running natively on Windows, not just from a container.
+
+A cookies.txt browser extension sidesteps both, because it runs *inside* Chrome
+and reads cookies through the extension API, with no decryption involved. Hence
+the manual export.
+
+Firefox is the exception — its `cookies.sqlite` isn't OS-encrypted, so mounting a
+Firefox profile would work. That path isn't implemented here; open an issue if
+you want it.
+
+</details>
+
 The banner shows an `Engine` line with how long ago you last pulled the image —
 green up to a week, amber past that, red past two weeks.
 

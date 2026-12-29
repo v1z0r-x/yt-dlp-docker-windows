@@ -162,8 +162,13 @@ yt
 
 Menu options: download a URL (audio 320/256/192 kbps MP3, best-native audio, or
 video best/1080p/720p/480p), change save folder (Explorer picker), update the
-yt-dlp image, engine info, quit. Downloads land in `~\downloads` by default.
-Config lives at the top of the script (`$Image`, `$SaveDir`, `$CookiesFile`).
+yt-dlp image, engine info, **retry last URL**, quit. Downloads land in
+`~\downloads` by default. Config lives at the top of the script (`$Image`,
+`$SaveDir`, `$CookiesFile`).
+
+**Retry last URL** re-runs the previous link at the previous quality without
+re-pasting either — for when the fix was somewhere else (adding cookies, turning
+the VPN off, waiting out a rate limit) and you just want the same download again.
 
 The banner shows an `Engine` line with how long ago you last pulled the image —
 green up to a week, amber past that, red past two weeks.
@@ -209,7 +214,8 @@ What's offered changes with the failure:
 | `400 Bad Request` / downloads suddenly fail everywhere | YouTube changed their API | menu option 3 (`docker pull`) |
 | **`HTTP Error 403: Forbidden`** *(YouTube)* | **your local image is stale** — YouTube rotated its player JS and this yt-dlp can no longer sign media URLs | **menu option 3 (`docker pull`).** *Not* an IP problem — see below |
 | `HTTP Error 403: Forbidden` *(any other site)* | either a stale image **or** a genuine IP block — many sites refuse datacenter ranges | update the image first; if that fails, retry **without** the VPN |
-| `Sign in to confirm you're not a bot` / `HTTP 429` | your IP *is* rate-limited or flagged | hop VPN exit node / hotspot, or wait 30–60 min **without retrying**; cookies as last resort |
+| `HTTP Error 429: Too Many Requests` | your IP *is* rate-limited | wait 30–60 min **without retrying**, or change exit node / use a hotspot |
+| **`Sign in to confirm you're not a bot`** | **a bot wall, not a rate limit** — YouTube wants a signed-in session | **`cookies.txt` from a throwaway account.** Changing country does *not* fix this — see below |
 | `Sign in to confirm your age` | age-gated video | needs `cookies.txt` from a logged-in throwaway account; IP changes don't help |
 | `yt` not recognized | function not in `$PROFILE`, or profile blocked | step 4; check `Get-ExecutionPolicy` isn't `Restricted` |
 | Parse errors with `â` garbage in them | script file got re-encoded | current script is pure ASCII and immune; re-download it |
@@ -249,6 +255,32 @@ been failing from byte one.
 "Rebuilt daily" is the upstream *intent* — in practice the `latest` tag can
 itself lag by a week, and `docker run` always serves your **local** cache, so
 an image you pulled two months ago stays two months old until you pull again.
+
+### Why country-hopping doesn't beat a bot wall
+
+A 429 and a bot wall look similar and get conflated constantly, but only one of
+them is about your address:
+
+| | `429 Too Many Requests` | `Sign in to confirm you're not a bot` |
+|---|---|---|
+| What it means | too many requests from this IP | YouTube wants a signed-in session |
+| Does a different IP help? | yes | **usually not** |
+| Fix | wait, or change exit node | `cookies.txt` |
+
+The reason switching countries fails is that **every commercial VPN exit is a
+datacenter range**, and YouTube scores those alike wherever they terminate.
+Moving from a flagged datacenter IP in one country to a flagged datacenter IP in
+another is not a meaningfully different address to it — what it is checking is
+residential versus datacenter, not geography. The script now separates the two
+failures and leads with cookies for the bot wall.
+
+In order of what actually works:
+
+1. **`cookies.txt` from a logged-in throwaway account** (setup section above).
+   This is the real fix, not the last resort.
+2. **VPN off entirely, or tether to your phone.** A genuine residential IP beats
+   any exit node you can rent.
+3. **Wait 30–60 minutes without retrying.** Retrying into a wall reinforces it.
 
 ### …but only on YouTube
 
@@ -293,6 +325,32 @@ while a YouTube 403 still gets told the opposite.
 - GUI alternative (Parabolic): <https://github.com/NickvisionApps/Parabolic>
 
 ---
+
+## Development
+
+`Install-YTDownloader.ps1` is the source of truth — it carries `YT-Downloader.ps1`
+inside a single-quoted here-string. Edit the installer, then regenerate:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\Build-Downloader.ps1
+```
+
+Then run the tests:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tests\Test-NoDrift.ps1
+powershell -ExecutionPolicy Bypass -File tests\Test-Classification.ps1
+powershell -ExecutionPolicy Bypass -File tests\Test-RetryPrompt.ps1
+```
+
+| Test | Asserts |
+|---|---|
+| `Test-NoDrift` | the committed script matches the installer's here-string, both are pure ASCII, both parse |
+| `Test-Classification` | the shipped regex chain sorts 18 real yt-dlp errors into the right failure kind, including regressions where a recovered `WARNING` must not outrank the fatal `ERROR` |
+| `Test-RetryPrompt` | the retry prompt offers no retry where one cannot work, preselects the pull for a stale image, and flags retry as not recommended for a 429 or bot wall |
+
+`Test-Classification` scrapes the regexes out of the installer rather than
+copying them, so the cases always run against what actually ships.
 
 ## Credits
 

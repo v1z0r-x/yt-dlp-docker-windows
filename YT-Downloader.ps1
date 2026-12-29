@@ -357,7 +357,14 @@ function Invoke-Download {
     $kind = 'unknown'
     if     ($probe -match 'HTTP Error 403|403: Forbidden|403 Forbidden')                  { $kind = '403' }
     elseif ($probe -match 'confirm your age|age-restricted|age_limit')                    { $kind = 'age' }
-    elseif ($probe -match 'HTTP Error 429|Too Many Requests|Sign in to confirm|not a bot'){ $kind = '429' }
+    # A bot wall and a plain rate limit are NOT the same failure and the fixes differ.
+    # 429 = too many requests from this IP; waiting or changing exit node works.
+    # Bot wall = YouTube wants a signed-in session. Changing IP mostly does nothing,
+    # because every commercial VPN exit is a datacenter range and YouTube scores them
+    # all alike - the country is irrelevant, residential-vs-datacenter is the check.
+    # ('you.re not' cannot collide with 'your age'; the age branch runs first anyway.)
+    elseif ($probe -match 'not a bot|confirm you.re not')                               { $kind = 'botwall' }
+    elseif ($probe -match 'HTTP Error 429|Too Many Requests')                           { $kind = '429' }
     # -match is case-insensitive; 'video (is )?unavailable' covers both of yt-dlp's
     # phrasings ('Video unavailable' and 'This video is unavailable')
     elseif ($probe -match 'Private video|video (is )?unavailable|video is not available|removed by the uploader|account associated with this video has been terminated|members-only|Join this channel|not available in your country') { $kind = 'unavailable' }
@@ -369,6 +376,7 @@ function Invoke-Download {
         '403'         { if ($isYouTube) { Write-Warn 'FAILED - 403 Forbidden (stale image)' }
                         else            { Write-Warn 'FAILED - 403 Forbidden' } }
         'age'         { Write-Warn 'FAILED - age-gated video' }
+        'botwall'     { Write-Warn 'FAILED - bot wall (needs cookies)' }
         '429'         { Write-Warn 'FAILED - 429 rate limited (your IP)' }
         'unavailable' { Write-Warn 'FAILED - video not available to you' }
         'extractor'   { Write-Warn 'FAILED - extractor out of date' }
@@ -404,8 +412,20 @@ function Invoke-Download {
             Write-Note 'Age-gated video - needs cookies.txt from a logged-in throwaway account.'
             Write-Note 'Not an IP problem: waiting or changing exit node will not help.'
         }
+        'botwall' {
+            Write-Note 'Bot wall - YouTube wants a signed-in session, not a different IP.'
+            Write-Note 'Country-hopping rarely helps: every commercial VPN exit is a'
+            Write-Note 'datacenter range, and YouTube scores them all alike. What it'
+            Write-Note 'checks is residential-vs-datacenter, not which country.'
+            Write-Note 'In order of what actually works:'
+            Write-Note ('  1. ' + $CookiesFile)
+            Write-Note '     exported from a logged-in THROWAWAY account (see README)'
+            Write-Note '  2. VPN off entirely, or tether to your phone - a real'
+            Write-Note '     residential IP beats any exit node you can rent'
+            Write-Note '  3. wait 30-60 min WITHOUT retrying, then try again'
+        }
         '429' {
-            Write-Note '429 / bot wall - THIS one really is your IP.'
+            Write-Note '429 rate limit - THIS one really is your IP.'
             Write-Note 'Wait 30-60 min without retrying, or change exit node / use a hotspot.'
             Write-Note 'An exported cookies.txt in your home folder is the last resort.'
         }
@@ -463,8 +483,9 @@ function Start-Download {
         }
         if ($canRetry) {
             $rh = 'after fixing the problem above'
-            if ($kind -eq '429')  { $rh = 'NOT recommended ' + $G.Md + ' retrying makes a 429 worse' }
-            elseif ($wantsPull)   { $rh = 'same image, will likely fail again' }
+            if     ($kind -eq '429')     { $rh = 'NOT recommended ' + $G.Md + ' retrying makes a 429 worse' }
+            elseif ($kind -eq 'botwall') { $rh = 'NOT recommended ' + $G.Md + ' needs cookies, not another try' }
+            elseif ($wantsPull)          { $rh = 'same image, will likely fail again' }
             $opts += 'Retry now'; $hints += $rh; $map += 'retry'
         }
         if (-not $wantsPull) {
@@ -495,11 +516,23 @@ function Start-Download {
 # ---- main loop --------------------------------------------------------------
 try { Ensure-Docker } catch { Write-Bad $_; Read-Host 'Enter to exit'; exit 1 }
 
+# remembered for 'Retry last URL', so a failure that needs a fix elsewhere (cookies,
+# VPN off, a wait) can be re-run without re-pasting the link or re-picking quality
+$LastUrl = ''
+$LastFmt = @()
+
 while ($true) {
     Show-Banner
+    # 1-4 keep their numbers; retry slots in before Quit so muscle memory survives
+    if ($LastUrl) {
+        $lastHint = $LastUrl
+        if ($lastHint.Length -gt 36) { $lastHint = $lastHint.Substring(0,33) + '...' }
+    } else {
+        $lastHint = 'nothing downloaded yet'
+    }
     $action = Read-Menu 'Menu:' `
-        @('Download a URL','Change save folder','Update yt-dlp image','Info / about engine','Quit') '1' `
-        @('','','pull latest release',('versions ' + $G.Md + ' paths ' + $G.Md + ' links'),'')
+        @('Download a URL','Change save folder','Update yt-dlp image','Info / about engine','Retry last URL','Quit') '1' `
+        @('','','pull latest release',('versions ' + $G.Md + ' paths ' + $G.Md + ' links'),$lastHint,'')
     switch ($action) {
         '2' { $p = Pick-Folder; if ($p) { $SaveDir = $p }; continue }
         '3' {
@@ -510,15 +543,26 @@ while ($true) {
             Read-Host "`n   Enter to continue"; continue
         }
         '4' { Show-Info; continue }
-        '5' { Write-Host ("`n   Bye. " + $G.N1 + "`n") -ForegroundColor Magenta; break }
+        '5' {
+            if ([string]::IsNullOrWhiteSpace($LastUrl)) {
+                Write-Bad 'Nothing to retry - no URL downloaded yet this session.'
+                Read-Host "`n   Enter for menu"; continue
+            }
+            Write-Host ("`n   " + $G.Dn + ' retrying ' + $LastUrl) -ForegroundColor Cyan
+            Start-Download -Url $LastUrl -FmtArgs $LastFmt
+            Read-Host "`n   Enter for menu"; continue
+        }
+        '6' { Write-Host ("`n   Bye. " + $G.N1 + "`n") -ForegroundColor Magenta; break }
         default {
             Write-Host ('   ' + $G.Pr + ' ') -ForegroundColor Magenta -NoNewline
             $url = Read-Host 'paste YouTube URL'
             if ([string]::IsNullOrWhiteSpace($url)) { continue }
             $fmt = Get-FormatArgs
+            $LastUrl = $url
+            $LastFmt = $fmt
             Start-Download -Url $url -FmtArgs $fmt
             Read-Host "`n   Enter for menu"
         }
     }
-    if ($action -eq '5') { break }
+    if ($action -eq '6') { break }
 }

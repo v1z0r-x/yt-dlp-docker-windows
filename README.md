@@ -162,13 +162,22 @@ yt
 
 Menu options: download a URL (audio 320/256/192 kbps MP3, best-native audio, or
 video best/1080p/720p/480p), change save folder (Explorer picker), update the
-yt-dlp image, engine info, **retry last URL**, quit. Downloads land in
-`~\downloads` by default. Config lives at the top of the script (`$Image`,
-`$SaveDir`, `$CookiesFile`).
+yt-dlp image, engine info, **retry last URL**, **temporary cookies**, quit.
+Downloads land in `~\downloads` by default. Config lives at the top of the
+script (`$Image`, `$SaveDir`, `$CookiesFile`).
 
 **Retry last URL** re-runs the previous link at the previous quality without
 re-pasting either — for when the fix was somewhere else (adding cookies, turning
 the VPN off, waiting out a rate limit) and you just want the same download again.
+
+**Temporary cookies** loads a `cookies.txt` for this session only. It is copied
+to a file under `%TEMP%`, used for every download while the script is open, then
+overwritten and deleted when you quit. Your `~\cookies.txt` is never written, so
+nothing persists and no session token is left in a predictable path.
+
+> Cookies cannot be *generated* — they are a real signed-in Google session, so
+> they have to come from a browser you are logged into. The temporary option just
+> means they don't outlive the session.
 
 The banner shows an `Engine` line with how long ago you last pulled the image —
 green up to a week, amber past that, red past two weeks.
@@ -273,6 +282,10 @@ Moving from a flagged datacenter IP in one country to a flagged datacenter IP in
 another is not a meaningfully different address to it — what it is checking is
 residential versus datacenter, not geography. The script now separates the two
 failures and leads with cookies for the bot wall.
+
+When a bot wall is detected, the retry prompt now leads with **"Load temporary
+cookies, then retry"** and preselects it, because that is the fix. You get a file
+picker, the cookies are used for that session only, and they are shredded on quit.
 
 In order of what actually works:
 

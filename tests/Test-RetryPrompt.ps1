@@ -33,6 +33,7 @@ function docker { $global:LASTEXITCODE = 0 }
 $PULL  = 'Update image, then retry'
 $RETRY = 'Retry now'
 $MENU  = 'Back to menu'
+$COOKS = 'Load temporary cookies, then retry'
 
 $fail = 0
 foreach ($kind in @('403','extractor','unknown','429','botwall','filesystem','docker','age','unavailable')) {
@@ -45,6 +46,7 @@ foreach ($kind in @('403','extractor','unknown','429','botwall','filesystem','do
     $defLabel = $o.Options[[int]$o.Default - 1]
     $retryIdx = [array]::IndexOf($o.Options, $RETRY)
     $pullIdx  = [array]::IndexOf($o.Options, $PULL)
+    $cooksIdx = [array]::IndexOf($o.Options, $COOKS)
     $errs = @()
 
     # always an escape hatch, never a duplicate option
@@ -60,10 +62,24 @@ foreach ($kind in @('403','extractor','unknown','429','botwall','filesystem','do
         if ($o.Default -ne '1')  { $errs += 'pull not preselected' }
     }
 
-    # retrying these makes things worse / cannot help: must back off by default
-    # and must say so on the retry option rather than presenting it neutrally
-    if ($kind -in @('429','botwall')) {
+    # a signed-in session is the real fix for these, so cookies must lead and be
+    # preselected. Defaulting a bot wall to "wait and retry" is what sends people
+    # round in circles changing exit nodes.
+    if ($kind -in @('botwall','age','unavailable')) {
+        if ($cooksIdx -lt 0)     { $errs += 'cookies not offered' }
+        elseif ($cooksIdx -ne 0) { $errs += 'cookies not first' }
+        if ($o.Default -ne '1')  { $errs += 'cookies not preselected' }
+    }
+
+    # cookies cannot help a plain rate limit, so that one must still back off
+    if ($kind -eq '429') {
+        if ($cooksIdx -ge 0)     { $errs += 'offers cookies for a plain 429' }
         if ($defLabel -ne $MENU) { $errs += 'does not default to backing off' }
+    }
+
+    # where retry IS offered but makes things worse, say so rather than present
+    # it neutrally next to the real fix
+    if ($kind -in @('429','botwall')) {
         if ($retryIdx -lt 0) { $errs += 'retry missing' }
         elseif ($o.Hints[$retryIdx] -notmatch 'NOT recommended') { $errs += 'retry not flagged' }
     }

@@ -107,7 +107,9 @@ function Show-Banner {
         else                 { Write-Status 'Engine' ('updated ' + [string]$age + ' day(s) ago') Green }
     }
     Write-Status 'Save to' $SaveDir Cyan
-    if (Test-Path $CookiesFile -PathType Leaf) {
+    if ($script:TempCookies -and (Test-Path $script:TempCookies -PathType Leaf)) {
+        Write-Status 'Cookies' ('temporary ' + $G.Md + ' session only, shredded on quit') Yellow
+    } elseif (Test-Path $CookiesFile -PathType Leaf) {
         Write-Status 'Cookies' ($CookiesFile + ' (authenticated)') Yellow
     } else {
         Write-Status 'Cookies' ('none ' + $G.Md + ' anonymous mode') DarkGray
@@ -187,6 +189,82 @@ function Read-Menu {
         return $Default
     }
     return $sel
+}
+
+# ---- cookies ------------------------------------------------------------------
+# Two modes. $CookiesFile (~\cookies.txt) is the persistent one: present on disk,
+# used by every run, and it outlives the session. Temporary cookies are copied to a
+# per-session file under TEMP, used only while the script is open, and shredded on
+# the way out - so a session token is not left sitting in a predictable path.
+$script:TempCookies = ''
+
+function Get-ActiveCookies {
+    # temporary wins over persistent; '' means anonymous
+    if ($script:TempCookies -and (Test-Path $script:TempCookies -PathType Leaf)) { return $script:TempCookies }
+    if (Test-Path $CookiesFile -PathType Leaf) { return $CookiesFile }
+    return ''
+}
+
+function Clear-TempCookies {
+    if (-not $script:TempCookies) { return }
+    if (Test-Path $script:TempCookies -PathType Leaf) {
+        # overwrite before unlinking: this file is a live Google session
+        try {
+            $len = (Get-Item $script:TempCookies).Length
+            if ($len -gt 0) {
+                $buf = New-Object byte[] $len
+                (New-Object Random).NextBytes($buf)
+                [System.IO.File]::WriteAllBytes($script:TempCookies, $buf)
+            }
+        } catch { }
+        Remove-Item $script:TempCookies -Force -ErrorAction SilentlyContinue
+    }
+    $script:TempCookies = ''
+}
+
+function Pick-CookiesFile {
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title       = 'Select the cookies.txt you exported'
+    $dlg.Filter      = 'Cookie files (*.txt)|*.txt|All files (*.*)|*.*'
+    $dlg.InitialDirectory = if (Test-Path "$HOME\Downloads") { "$HOME\Downloads" } else { $HOME }
+    $top = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false }
+    if ($dlg.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) { return $dlg.FileName }
+    return $null
+}
+
+function Set-TempCookies {
+    Write-Host ''
+    Write-Host '   Temporary cookies' -ForegroundColor Cyan
+    Write-Note 'Cookies cannot be generated - they are a real signed-in Google'
+    Write-Note 'session. Export one with a cookies.txt browser extension while'
+    Write-Note 'logged into a THROWAWAY account, then pick the file here.'
+    Write-Note 'It is copied to a session-only file and shredded when you quit;'
+    Write-Note ('your ' + $CookiesFile + ' is never written.')
+    Write-Host ''
+    $src = Pick-CookiesFile
+    if (-not $src) { Write-Note 'cancelled - still anonymous'; return }
+    if (-not (Test-Path $src -PathType Leaf)) { Write-Bad 'That file does not exist.'; return }
+
+    # cheap sanity check: Netscape cookie jars start with a known header, and a jar
+    # with no youtube/google domain in it will not get past a bot wall
+    $head = ''
+    try { $head = (Get-Content $src -TotalCount 40 -ErrorAction Stop) -join "`n" } catch { }
+    if ($head -notmatch 'Netscape HTTP Cookie File|^#') {
+        Write-Note 'Warning: this does not look like a Netscape cookies.txt export.'
+    }
+    if ($head -notmatch 'youtube|google') {
+        Write-Note 'Warning: no youtube/google domain seen near the top of the file.'
+    }
+
+    Clear-TempCookies
+    $script:TempCookies = Join-Path $env:TEMP ('ytdl-cookies-' + [guid]::NewGuid().ToString('N') + '.txt')
+    try {
+        Copy-Item $src $script:TempCookies -Force
+        Write-Ok 'Temporary cookies loaded for this session.'
+    } catch {
+        $script:TempCookies = ''
+        Write-Bad ('Could not copy that file: ' + $_.Exception.Message)
+    }
 }
 
 function Pick-Folder {
@@ -282,11 +360,13 @@ function Invoke-Download {
     if ($mount -match '^[A-Za-z]:$') { $mount += '/' }
     $runArgs = @('run','--rm','-v',($mount + ':/downloads'))
     $cookieArgs = @()
-    if (Test-Path $CookiesFile -PathType Leaf) {
-        $cMount = $CookiesFile -replace '\\','/'
+    $activeCookies = Get-ActiveCookies
+    if ($activeCookies) {
+        $cMount = $activeCookies -replace '\\','/'
         $runArgs   += @('-v',($cMount + ':/cookies.txt:ro'))
         $cookieArgs = @('--cookies','/cookies.txt')
-        Write-Host ("`n   " + $G.Dot + ' using cookies.txt (authenticated)') -ForegroundColor Yellow
+        $mode = if ($activeCookies -eq $script:TempCookies) { 'temporary cookies (session only)' } else { 'cookies.txt (authenticated)' }
+        Write-Host ("`n   " + $G.Dot + ' using ' + $mode) -ForegroundColor Yellow
     }
     $runArgs += @($Image) + $SleepArgs + $cookieArgs + $FmtArgs +
                 @('-o','/downloads/%(title)s.%(ext)s',$Url)
@@ -471,8 +551,19 @@ function Start-Download {
 
         $canRetry  = $kind -notin @('age','unavailable')
         $wantsPull = $kind -in @('403','extractor','unknown')
+        # the failures a signed-in session actually solves. For these, loading
+        # cookies is the fix, so it leads and is preselected - telling someone to
+        # wait or hop exit nodes against a bot wall is what sent them in circles.
+        $wantsCooks = $kind -in @('botwall','age','unavailable')
 
         $opts = @(); $hints = @(); $map = @()
+        if ($wantsCooks) {
+            $ch = 'the actual fix for this one'
+            if ($script:TempCookies) { $ch = 'swap in a different session and try again' }
+            $opts += 'Load temporary cookies, then retry'
+            $hints += $ch
+            $map += 'cookieretry'
+        }
         if ($wantsPull) {
             $ph = 'recommended ' + $G.Md + ' fixes most failures'
             if     ($kind -eq '403')       { $ph = 'recommended ' + $G.Md + ' fixes most 403s' }
@@ -495,8 +586,8 @@ function Start-Download {
         }
         $opts += 'Back to menu'; $hints += ''; $map += 'menu'
 
-        # default to the pull when it is the real fix, otherwise to backing out
-        $default = if ($wantsPull) { '1' } else { [string]$opts.Count }
+        # preselect whichever action is the real fix; otherwise back out
+        $default = if ($wantsCooks -or $wantsPull) { '1' } else { [string]$opts.Count }
 
         Write-Host ''
         $sel = Read-Menu 'What now?' $opts $default $hints
@@ -506,6 +597,10 @@ function Start-Download {
                 docker pull $Image
                 if ($LASTEXITCODE -eq 0) { Write-Ok 'Image updated - retrying.' }
                 else { Write-Bad 'Pull failed - retrying with the current image anyway.' }
+            }
+            'cookieretry' {
+                Set-TempCookies
+                if (-not (Get-ActiveCookies)) { Write-Note 'Still anonymous - the retry will almost certainly fail the same way.' }
             }
             'retry' { Write-Host ("`n   " + $G.Dn + ' retrying...') -ForegroundColor Cyan }
             'menu'  { return }
@@ -521,6 +616,9 @@ try { Ensure-Docker } catch { Write-Bad $_; Read-Host 'Enter to exit'; exit 1 }
 $LastUrl = ''
 $LastFmt = @()
 
+# try/finally so a loaded session token is shredded on the way out, including when
+# the loop throws. (A hard Ctrl+C can still skip it; the file lives in TEMP.)
+try {
 while ($true) {
     Show-Banner
     # 1-4 keep their numbers; retry slots in before Quit so muscle memory survives
@@ -530,9 +628,16 @@ while ($true) {
     } else {
         $lastHint = 'nothing downloaded yet'
     }
+    if ($script:TempCookies -and (Test-Path $script:TempCookies -PathType Leaf)) {
+        $cookHint = 'loaded ' + $G.Md + ' session only'
+    } elseif (Test-Path $CookiesFile -PathType Leaf) {
+        $cookHint = 'persistent cookies.txt in use'
+    } else {
+        $cookHint = 'anonymous ' + $G.Md + ' needed for bot walls'
+    }
     $action = Read-Menu 'Menu:' `
-        @('Download a URL','Change save folder','Update yt-dlp image','Info / about engine','Retry last URL','Quit') '1' `
-        @('','','pull latest release',('versions ' + $G.Md + ' paths ' + $G.Md + ' links'),$lastHint,'')
+        @('Download a URL','Change save folder','Update yt-dlp image','Info / about engine','Retry last URL','Temporary cookies','Quit') '1' `
+        @('','','pull latest release',('versions ' + $G.Md + ' paths ' + $G.Md + ' links'),$lastHint,$cookHint,'')
     switch ($action) {
         '2' { $p = Pick-Folder; if ($p) { $SaveDir = $p }; continue }
         '3' {
@@ -552,7 +657,18 @@ while ($true) {
             Start-Download -Url $LastUrl -FmtArgs $LastFmt
             Read-Host "`n   Enter for menu"; continue
         }
-        '6' { Write-Host ("`n   Bye. " + $G.N1 + "`n") -ForegroundColor Magenta; break }
+        '6' {
+            if ($script:TempCookies -and (Test-Path $script:TempCookies -PathType Leaf)) {
+                Write-Host ''
+                $c = Read-Menu 'Temporary cookies are loaded:' @('Replace them','Clear them now','Back') '3'
+                if     ($c -eq '1') { Set-TempCookies }
+                elseif ($c -eq '2') { Clear-TempCookies; Write-Ok 'Temporary cookies shredded.' }
+            } else {
+                Set-TempCookies
+            }
+            Read-Host "`n   Enter for menu"; continue
+        }
+        '7' { Write-Host ("`n   Bye. " + $G.N1 + "`n") -ForegroundColor Magenta; break }
         default {
             Write-Host ('   ' + $G.Pr + ' ') -ForegroundColor Magenta -NoNewline
             $url = Read-Host 'paste YouTube URL'
@@ -564,5 +680,8 @@ while ($true) {
             Read-Host "`n   Enter for menu"
         }
     }
-    if ($action -eq '6') { break }
+    if ($action -eq '7') { break }
+}
+} finally {
+    Clear-TempCookies
 }
